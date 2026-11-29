@@ -152,6 +152,13 @@ read-back matches byte for byte.
 
 ## Usage
 
+> **No Arduino IDE needed:** a blank ESP32-S3 can be flashed straight from
+> the browser with the ready-made image from the
+> [Releases](../../releases) page - see
+> [First install on a blank ESP32](#first-install-on-a-blank-esp32-no-arduino-ide).
+> The Arduino steps below are only needed if you want to build the firmware
+> yourself.
+
 1. Open the `firmware/` folder in the Arduino IDE and select
    **Tools → Board → ESP32S3 Dev Module**. For the ESP32-S3 N16R8 also set
    **Flash Size → 16MB** and **PSRAM → OPI PSRAM**. Set
@@ -209,6 +216,34 @@ Serial / BLE commands: `MODE`, `ECU_RELEASE`, `DIAG_LIVE:1` / `DIAG_LIVE:0`,
 `INFO`, `DTC_READ`, `DTC_CLEAR:OBD` (or `KWP` / `UDS`). See the header of
 `firmware/diagnostics.h` for the answer formats.
 
+## First install on a blank ESP32 (no Arduino IDE)
+
+Every [release](../../releases) has two firmware files:
+
+| File | Use it for |
+|---|---|
+| `M3C-Firmware-vX.Y-FULL-first-install.bin` | **First install over USB** on a blank (or any) ESP32-S3: bootloader + two-slot partition table + firmware in one image, flashed at address `0x0` |
+| `M3C-Firmware-vX.Y.bin` | **Later updates from the phone** (Firmware screen → Upload .bin → UPDATE ESP32). Never flash this one at `0x0` |
+
+First install, using only a browser (Chrome or Edge on a computer - Safari
+is not supported):
+
+1. Download `M3C-Firmware-vX.Y-FULL-first-install.bin` from the latest
+   release.
+2. Open Espressif's web flasher:
+   [espressif.github.io/esptool-js](https://espressif.github.io/esptool-js/).
+3. Connect the ESP32-S3 over USB and press **Connect**, then pick its port.
+   If it does not connect: hold the **BOOT** button, tap **RESET**, release
+   BOOT and try again.
+4. Press **Erase Flash** (clears whatever was on the board before).
+5. Set **Flash Address** to `0x0`, choose the FULL file and press
+   **Program**.
+6. When it is done, press **RESET**. The board starts as `M3C_Flasher` -
+   connect with the app and check the version on the Firmware screen.
+
+After this one-time install, all further updates go over Bluetooth from the
+phone (see the next section) - no cable needed.
+
 ## Firmware update over the SD card (no USB cable)
 
 From firmware 2.2, the ESP32 can update itself from a file on the SD card,
@@ -231,7 +266,8 @@ used in place of the other.
 
 How to update:
 
-1. In the Arduino IDE: **Sketch → Export Compiled Binary**. Use the plain
+1. Download `M3C-Firmware-vX.Y.bin` from the latest release on the phone -
+   or build it yourself in the Arduino IDE: **Sketch → Export Compiled Binary**. Use the plain
    app file (for example `ktm_m3c_flasher.ino.bin`), **not** the one ending
    in `.merged.bin`.
 2. Put it on the SD card in `/firmware/` - from a card reader, or over
@@ -243,7 +279,9 @@ The update is blocked while a flash or diagnostics session is running, the
 same safety lock as everything else. Keep power connected during the update.
 
 **One-time setup:** the two-slot partition table must be flashed once over
-USB (see Usage, step 1). After that every update goes through the SD card.
+USB - either with the FULL release image (see
+[First install](#first-install-on-a-blank-esp32-no-arduino-ide)) or with the
+Arduino IDE (see Usage, step 1). After that every update goes through the SD card.
 On the old single-slot layout the update reports `OTA:ERR:NO_OTA_PARTITION`.
 
 Serial / BLE commands: `FW_LIST`, `OTA_INFO`, `OTA_UPDATE:<name>` (name is a
