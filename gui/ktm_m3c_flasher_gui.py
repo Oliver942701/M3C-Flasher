@@ -1585,6 +1585,29 @@ class FlasherGUI:
                     self._log('❌ Wrong file size - writing refused', 'err')
                     done = True
                     break
+                elif line.startswith('ERR:WRITEFULL_VIN_MISMATCH:'):
+                    parts = line.split(':')
+                    file_vin = parts[2] if len(parts) > 2 else '?'
+                    ecu_vin = parts[3] if len(parts) > 3 else '?'
+                    self._log(line, 'err')
+                    self._log(f'❌ Wrong bike! File VIN {file_vin} ≠ ECU VIN {ecu_vin} - '
+                               'writing refused. Nothing was written.', 'err')
+                    done = True
+                    break
+                elif line.startswith('ERR:WRITEFULL_VIN_NOT_FOUND'):
+                    self._log(line, 'err')
+                    self._log('❌ No VIN found in the file - cannot confirm it is for '
+                               'this bike. Writing refused.', 'err')
+                    done = True
+                    break
+                elif line.startswith('ERR:WRITEFULL_NO_ECU_VIN'):
+                    self._log(line, 'err')
+                    self._log('❌ The ECU did not report its VIN - press CONNECT again. '
+                               'Writing refused.', 'err')
+                    done = True
+                    break
+                elif line.startswith('STEP:WriteFull_VinOK:'):
+                    self._log(f'✅ VIN OK: {line[len("STEP:WriteFull_VinOK:"):]} - file matches this ECU', 'ok')
                 elif line.startswith('ERR:WRITEFULL_NO_CHECKSUM_RECORDS'):
                     self._log(line, 'err')
                     self._log('❌ No M3C checksum record was found in the file - '

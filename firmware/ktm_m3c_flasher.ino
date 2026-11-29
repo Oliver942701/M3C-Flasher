@@ -17,7 +17,7 @@
 #define EXPECTED_BIN_SIZE 262144UL
 
 // 2.0 = flasher + diagnostics mode in one firmware
-#define FW_VERSION "2.2"
+#define FW_VERSION "2.3"
 
 CanFrame rxFrame;
 String serialBuf = "";
@@ -805,6 +805,68 @@ bool confirmBlock(uint8_t page, uint8_t counter) {
   return resp[0] == 0x57;
 }
 
+// ---------------------------------------------------------------------
+// VIN CHECK BEFORE WRITING
+// The flash file carries the bike's VIN (17 ASCII characters). In a real
+// M3C dump (VBKU..., read with Flex) it sits at file offset 0x3A01C.
+// Before anything is sent to the ECU, the file's VIN must be exactly the
+// VIN the ECU reported at CONNECT - so a file from another bike can never
+// be written into this ECU.
+// ---------------------------------------------------------------------
+#define BIN_VIN_OFFSET 0x3A01CUL
+#define VIN_LEN 17
+
+static bool isVinChar(uint8_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z');
+}
+
+// The VIN the ECU reported at CONNECT, or "" if it is not a valid VIN.
+String ecuVin() {
+  String v = g_vin;
+  v.trim();
+  if (v.length() < VIN_LEN) return "";
+  v = v.substring(0, VIN_LEN);
+  for (int i = 0; i < VIN_LEN; i++) if (!isVinChar((uint8_t)v[i])) return "";
+  return v;
+}
+
+// 1 = file VIN matches the ECU, 0 = file has another VIN (fileVin set),
+// -1 = no VIN found in the file.
+int checkFileVin(const char* filename, const String& vin, String& fileVin) {
+  fileVin = "";
+  File f = SD.open(filename, FILE_READ);
+  if (!f) return -1;
+
+  // 1) The known place in the file.
+  uint8_t v[VIN_LEN];
+  bool looksLikeVin = f.seek(BIN_VIN_OFFSET) && f.read(v, VIN_LEN) == VIN_LEN;
+  for (int i = 0; looksLikeVin && i < VIN_LEN; i++) if (!isVinChar(v[i])) looksLikeVin = false;
+  if (looksLikeVin) {
+    for (int i = 0; i < VIN_LEN; i++) fileVin += (char)v[i];
+    f.close();
+    return fileVin == vin ? 1 : 0;
+  }
+
+  // 2) Other software layout: look for the ECU's VIN anywhere in the file.
+  static uint8_t buf[512 + VIN_LEN];
+  size_t keep = 0;
+  bool found = false;
+  f.seek(0);
+  while (!found && f.available()) {
+    int n = f.read(buf + keep, 512);
+    if (n <= 0) break;
+    size_t len = keep + n;
+    for (size_t i = 0; i + VIN_LEN <= len; i++) {
+      if (memcmp(buf + i, vin.c_str(), VIN_LEN) == 0) { found = true; break; }
+    }
+    keep = (len >= VIN_LEN - 1) ? VIN_LEN - 1 : len;
+    memmove(buf, buf + len - keep, keep);
+  }
+  f.close();
+  if (found) fileVin = vin;
+  return found ? 1 : -1;
+}
+
 bool writeFullFlash(const char* filename) {
   webFailReason = "";
   webFixedFile = "";
@@ -828,6 +890,37 @@ bool writeFullFlash(const char* filename) {
       webFailReason = "wrong file size (" + String((unsigned long)sz) + " bytes, expected 262144)";
       return false;
     }
+  }
+
+  // VIN check - before the checksum and before the ECU is touched.
+  // A file from another bike (other VIN) is never written.
+  {
+    Out.println("STEP:WriteFull_VinCheck");
+    webStatusText = "Checking VIN...";
+    String vin = ecuVin();
+    if (vin.length() == 0) {
+      Out.println("ERR:WRITEFULL_NO_ECU_VIN");
+      webFailReason = "the ECU did not report a valid VIN - CONNECT again";
+      return false;
+    }
+    String fileVin;
+    int vr = checkFileVin(filename, vin, fileVin);
+    if (vr == 0) {
+      Out.print("ERR:WRITEFULL_VIN_MISMATCH:");
+      Out.print(fileVin);
+      Out.print(":");
+      Out.println(vin);
+      webFailReason = "file is for another bike (file VIN " + fileVin + ", ECU VIN " + vin + ")";
+      return false;
+    }
+    if (vr < 0) {
+      Out.print("ERR:WRITEFULL_VIN_NOT_FOUND:");
+      Out.println(vin);
+      webFailReason = "no VIN found in the file - cannot confirm it belongs to this bike";
+      return false;
+    }
+    Out.print("STEP:WriteFull_VinOK:");
+    Out.println(vin);
   }
 
   // CHANGE: ALWAYS, before touching the ECU at all, we verify the

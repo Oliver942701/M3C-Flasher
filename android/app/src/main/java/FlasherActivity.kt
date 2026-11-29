@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -73,6 +74,7 @@ private val Orange = Color(0xFFFF6A13)
 private val Green = Color(0xFF4EC9B0)
 private val Red = Color(0xFFF44747)
 private val Grey = Color(0xFF888888)
+private val TickGreen = Color(0xFF2ECC40)
 private val CardBg = Color(0xFF252526)
 
 class FlasherActivity : ComponentActivity() {
@@ -173,6 +175,9 @@ fun FlasherScreen(m: FlasherModel) {
     ) { uri ->
         if (uri != null && downloadName.isNotEmpty()) m.downloadFile(downloadName, uri)
     }
+
+    // SD card <-> phone transfer window (progress, then a green tick).
+    m.transferTitle?.let { title -> TransferDialog(m, title) }
 
     // Try to connect once when the app opens.
     LaunchedEffect(Unit) {
@@ -828,7 +833,25 @@ private fun InfoLine(label: String, value: String) {
 @Composable
 private fun FirmwareDialog(m: FlasherModel, onClose: () -> Unit, onUpload: () -> Unit) {
     var selected by remember { mutableStateOf<String?>(null) }
+    var confirmFwDelete by remember { mutableStateOf<String?>(null) }
     val canAct = m.bleState == BleLink.State.READY && !m.busy && !m.updatingFirmware
+    // A deleted file must not stay selected.
+    if (selected != null && m.fwFiles.none { it.name == selected }) selected = null
+    confirmFwDelete?.let { name ->
+        AlertDialog(
+            onDismissRequest = { confirmFwDelete = null },
+            title = { Text("Delete firmware file?") },
+            text = { Text("$name will be removed from the SD card (/firmware). The firmware running on the ESP32 is not affected.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmFwDelete = null
+                    selected = null
+                    m.deleteFirmware(name)
+                }) { Text("Delete", color = Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmFwDelete = null }) { Text("Cancel") } }
+        )
+    }
     AlertDialog(
         onDismissRequest = { if (!m.updatingFirmware) onClose() },
         title = { Text("ESP32 firmware update") },
@@ -886,6 +909,12 @@ private fun FirmwareDialog(m: FlasherModel, onClose: () -> Unit, onUpload: () ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onUpload, enabled = canAct) { Text("Upload .bin") }
                     OutlinedButton(onClick = { m.refreshFirmware() }, enabled = canAct) { Text("Refresh") }
+                }
+                selected?.let { name ->
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(onClick = { confirmFwDelete = name }, enabled = canAct) {
+                        Text("Delete selected", color = Red)
+                    }
                 }
             }
         },
@@ -983,4 +1012,67 @@ private fun InfoRow(label: String, value: String) {
         Text(label, color = Grey, modifier = Modifier.width(100.dp), fontSize = 14.sp)
         Text(value, fontFamily = FontFamily.Monospace, fontSize = 14.sp)
     }
+}
+
+// ======================================================================
+// File transfer window (SD card <-> phone)
+// ======================================================================
+@Composable
+private fun TransferDialog(m: FlasherModel, title: String) {
+    val state = m.transferState
+    // Done: show the green tick for 2 seconds, then close by itself.
+    LaunchedEffect(state, title) {
+        if (state == FlasherModel.TransferState.DONE) {
+            delay(2000)
+            m.dismissTransfer()
+        }
+    }
+    AlertDialog(
+        // Cannot be closed by tapping outside while the transfer runs.
+        onDismissRequest = { if (state != FlasherModel.TransferState.RUNNING) m.dismissTransfer() },
+        title = { Text(title, fontSize = 17.sp) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                when (state) {
+                    FlasherModel.TransferState.RUNNING -> {
+                        val p = (m.progress ?: 0f).coerceIn(0f, 1f)
+                        Text(
+                            "${(p * 100).toInt()} %",
+                            fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Orange
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { p },
+                            modifier = Modifier.fillMaxWidth().height(10.dp),
+                            color = Orange,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text("Keep the app open and the phone near the ESP32.", color = Grey, fontSize = 13.sp)
+                    }
+                    FlasherModel.TransferState.DONE -> {
+                        Text("✓", fontSize = 64.sp, fontWeight = FontWeight.Bold, color = TickGreen)
+                        Text("Done", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TickGreen)
+                        if (m.transferMessage.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(m.transferMessage, color = Grey, fontSize = 13.sp)
+                        }
+                    }
+                    FlasherModel.TransferState.FAILED -> {
+                        Text("✗", fontSize = 64.sp, fontWeight = FontWeight.Bold, color = Red)
+                        Text("Failed", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Red)
+                        Spacer(Modifier.height(6.dp))
+                        Text(m.transferMessage, fontSize = 14.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (state == FlasherModel.TransferState.FAILED) {
+                TextButton(onClick = { m.dismissTransfer() }) { Text("OK") }
+            }
+        },
+    )
 }

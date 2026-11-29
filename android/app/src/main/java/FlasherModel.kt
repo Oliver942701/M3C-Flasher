@@ -229,6 +229,8 @@ class FlasherModel private constructor(private val appContext: Context) {
         step == "WriteCalBlocks" -> "Unlocking ECU..."
         step == "PreReadHandshake" || step == "PreReadReauth" -> "Preparing read..."
         step.startsWith("SD_DUMP_START:") -> "Reading flash -> " + step.substringAfter(":").trimStart('/')
+        step == "WriteFull_VinCheck" -> "Checking VIN..."
+        step.startsWith("WriteFull_VinOK:") -> "VIN OK (${step.substringAfter("WriteFull_VinOK:")})"
         step == "WriteFull_ChecksumVerify" -> "Checking checksum..."
         step == "WriteFull_ChecksumAllOK" -> "Checksum OK"
         step == "WriteFull_ChecksumBad_Recalculating" -> "Checksum wrong - correcting..."
@@ -285,6 +287,33 @@ class FlasherModel private constructor(private val appContext: Context) {
         statusIsError = error
     }
 
+    // ------------------------------------------------------------------
+    // File transfer window (SD card <-> phone): shown on top of the screen
+    // so the progress is always visible, then a green tick when done.
+    // ------------------------------------------------------------------
+    enum class TransferState { RUNNING, DONE, FAILED }
+    /** Title of the transfer window, or null when no window is shown. */
+    var transferTitle by mutableStateOf<String?>(null); private set
+    var transferState by mutableStateOf(TransferState.RUNNING); private set
+    var transferMessage by mutableStateOf(""); private set
+
+    private fun transferStart(title: String) {
+        transferTitle = title
+        transferState = TransferState.RUNNING
+        transferMessage = ""
+    }
+    private fun transferDone(msg: String) {
+        if (transferTitle == null) return
+        transferMessage = msg
+        transferState = TransferState.DONE
+    }
+    private fun transferFail(msg: String) {
+        if (transferTitle == null || transferState != TransferState.RUNNING) return
+        transferMessage = msg
+        transferState = TransferState.FAILED
+    }
+    fun dismissTransfer() { transferTitle = null }
+
     // ==================================================================
     // Operation helpers
     // ==================================================================
@@ -315,6 +344,7 @@ class FlasherModel private constructor(private val appContext: Context) {
             try {
                 block()
             } catch (e: Exception) {
+                transferFail(if (e is LinkLost) "Bluetooth connection lost - try again" else "Error: ${e.message}")
                 // If Bluetooth dropped during a write, keep the special
                 // "ESP32 keeps writing" message set by the state handler.
                 if (!(e is LinkLost && writing)) setStatus("Error: ${e.message}", error = true)
@@ -464,6 +494,15 @@ class FlasherModel private constructor(private val appContext: Context) {
             code == "WRITEFULL_NOT_CONNECTED" -> "❌ Connect to the ECU first"
             code == "WRITEFULL_SD_NOT_READY" -> "❌ SD card not found"
             code == "WRITEFULL_FILE_NOT_FOUND" -> "❌ File not found on the SD card"
+            code == "WRITEFULL_NO_ECU_VIN" ->
+                "❌ The ECU did not report its VIN - press CONNECT again. Nothing was written."
+            code.startsWith("WRITEFULL_VIN_MISMATCH:") -> {
+                val p = code.split(":")
+                "❌ Wrong bike! File VIN ${p.getOrNull(1) ?: "?"} ≠ ECU VIN ${p.getOrNull(2) ?: "?"}. " +
+                    "Nothing was written."
+            }
+            code.startsWith("WRITEFULL_VIN_NOT_FOUND") ->
+                "❌ No VIN found in the file - cannot confirm it is for this bike. Nothing was written."
             code.startsWith("WRITEFULL_BAD_FILESIZE:") -> {
                 val sz = code.split(":").getOrNull(1) ?: "?"
                 "❌ Wrong file size: $sz B (must be $EXPECTED_BIN_SIZE B). Nothing was written."
@@ -526,6 +565,7 @@ class FlasherModel private constructor(private val appContext: Context) {
     /** Copies a file from the SD card to the phone ([target] chosen by the user). */
     fun downloadFile(name: String, target: Uri) = runOp {
         setStatus("Downloading $name...")
+        transferStart("Saving $name to the phone")
         progress = 0f
         val out = ByteArrayOutputStream()
         var size = -1L
@@ -555,6 +595,7 @@ class FlasherModel private constructor(private val appContext: Context) {
                     l == "SDGET_DONE" -> break
                     l.startsWith("ERR:") -> {
                         setStatus("Download failed ($l)", error = true)
+                        transferFail("Download failed ($l)")
                         return@runOp
                     }
                 }
@@ -564,6 +605,7 @@ class FlasherModel private constructor(private val appContext: Context) {
             if (resumes > 20) {
                 setStatus("Download failed: Bluetooth connection too unstable - move the phone closer and try again",
                     error = true)
+                transferFail("Bluetooth connection too unstable - move the phone closer and try again")
                 return@runOp
             }
             setStatus("Downloading $name... (resuming at ${out.size() / 1024} KB)")
@@ -571,12 +613,14 @@ class FlasherModel private constructor(private val appContext: Context) {
         }
         if (size >= 0 && out.size().toLong() != size) {
             setStatus("Download incomplete: ${out.size()} of $size B - try again", error = true)
+            transferFail("Download incomplete: ${out.size()} of $size B - try again")
             return@runOp
         }
         withContext(Dispatchers.IO) {
             appContext.contentResolver.openOutputStream(target)?.use { it.write(out.toByteArray()) }
         }
         setStatus("✅ Saved $name to the phone (${out.size()} B)")
+        transferDone("Saved to the phone (${out.size()} B)")
     }
 
     /** Copies a file from the phone to the SD card. */
@@ -590,6 +634,7 @@ class FlasherModel private constructor(private val appContext: Context) {
             return@runOp
         }
         setStatus("Uploading $name...")
+        transferStart("Uploading $name to the SD card")
         progress = 0f
         send("WUPLOAD:$name:${data.size}")
         expectOk("STATUS:UPLOAD_READY")
@@ -606,6 +651,7 @@ class FlasherModel private constructor(private val appContext: Context) {
         val note = if (data.size.toLong() != EXPECTED_BIN_SIZE)
             " - note: size ${data.size} B, a full flash file is $EXPECTED_BIN_SIZE B" else ""
         setStatus("✅ Uploaded $name$note", error = note.isNotEmpty())
+        transferDone("Uploaded to the SD card (${data.size} B)$note")
         listSd()
         selectedFile = name
     }
@@ -820,6 +866,20 @@ class FlasherModel private constructor(private val appContext: Context) {
         refreshFirmwareInline()
     }
 
+    /** Deletes [name] from /firmware on the SD card. */
+    fun deleteFirmware(name: String) = runOp(OpKind.SD) {
+        fwStatus = "Deleting $name..."
+        send("SDDEL:firmware/$name")
+        while (true) {
+            val l = next(10_000)
+            if (l == "STATUS:SD_DELETED") { fwStatus = "Deleted $name"; break }
+            if (l.startsWith("ERR:")) { fwStatus = "Could not delete $name"; break }
+        }
+        val msg = fwStatus
+        refreshFirmwareInline()
+        fwStatus = msg
+    }
+
     private suspend fun refreshFirmwareInline() {
         send("OTA_INFO")
         send("FW_LIST")
@@ -849,46 +909,92 @@ class FlasherModel private constructor(private val appContext: Context) {
             fwStatus = "This ESP32 has no second slot - flash firmware 2.2+ over USB first."
             return
         }
-        updatingFirmware = true
         scope.launch {
+            if (!opMutex.tryLock()) return@launch
+            updatingFirmware = true
+            // Own line channel, so the OTA:... answers reach this function
+            // (it does not run through runOp).
+            val ch = Channel<String>(Channel.UNLIMITED)
+            opLines = ch
+            val oldVersion = fwVersion
+            var rebooting = false
             try {
                 fwStatus = "Flashing $name..."
                 otaProgress = 0f
                 send("OTA_UPDATE:$name")
-                var rebooting = false
                 while (true) {
                     val l = next(120_000)
                     when {
                         l.startsWith("OTA:BEGIN:") -> fwStatus = "Writing firmware to the second slot..."
-                        l.startsWith("OTA:PROGRESS:") ->
-                            otaProgress = (l.split(":").getOrNull(2)?.toFloatOrNull() ?: 0f) / 100f
+                        l.startsWith("OTA:PROGRESS:") -> {
+                            val pct = l.split(":").getOrNull(2)?.toFloatOrNull() ?: 0f
+                            otaProgress = pct / 100f
+                            fwStatus = "Writing firmware... ${pct.toInt()}%"
+                        }
                         l == "OTA:DONE:REBOOT" -> { rebooting = true; break }
                         l.startsWith("OTA:ERR:") -> {
                             val r = l.removePrefix("OTA:ERR:")
-                            fwStatus = if (r == "NO_OTA_PARTITION")
-                                "This ESP32 has no second slot - flash firmware 2.2+ over USB first."
-                            else "Update failed: $r (old firmware is still running)"
+                            fwStatus = when {
+                                r == "NO_OTA_PARTITION" ->
+                                    "This ESP32 has no second slot - flash firmware 2.2+ over USB first."
+                                r.startsWith("LOCKED") ->
+                                    "Update refused: a flash or diagnostics session is running. End it first."
+                                else -> "Update failed: $r (old firmware is still running)"
+                            }
                             otaProgress = null
                             return@launch
                         }
                     }
                 }
-                if (rebooting) {
-                    otaProgress = null
-                    fwStatus = "✅ Done - ESP32 restarting on the new version, reconnecting..."
-                    ecuConnected = false; liveOn = false
-                    withTimeoutOrNull(5000) { while (bleState != BleLink.State.DISCONNECTED) delay(100) }
-                    ble.disconnect()
-                    delay(3000)
-                    ble.connect()
-                }
             } catch (e: Exception) {
-                // A LinkLost here is expected if the ESP rebooted before we
-                // read OTA:DONE; treat it as a reboot and reconnect.
-                fwStatus = "ESP32 restarting, reconnecting..."
-                ble.disconnect(); delay(3000); ble.connect()
+                // Link lost before OTA:DONE arrived - the ESP32 may still be
+                // writing or already rebooting. Wait for it and reconnect.
+                rebooting = true
+            } finally {
+                opLines = null
+                ch.close()
+                if (!rebooting) { updatingFirmware = false; opMutex.unlock() }
+            }
+
+            // ---- Reboot: wait for the link to drop, then reconnect ----
+            try {
+                otaProgress = null
+                ecuConnected = false; liveOn = false
+                fwStatus = "✅ Firmware written - ESP32 is restarting..."
+                withTimeoutOrNull(8_000) { while (bleState != BleLink.State.DISCONNECTED) delay(100) }
+                if (bleState != BleLink.State.DISCONNECTED) ble.disconnect()
+                delay(2_000)
+                val ok = withTimeoutOrNull(90_000) {
+                    var attempt = 0
+                    while (bleState != BleLink.State.READY) {
+                        if (bleState == BleLink.State.DISCONNECTED) {
+                            attempt++
+                            fwStatus = "ESP32 restarting - reconnecting (try $attempt)..."
+                            ble.connect()
+                        }
+                        delay(1_000)
+                    }
+                    true
+                } ?: false
+                if (!ok) {
+                    fwStatus = "Update was sent, but the ESP32 did not come back over Bluetooth. " +
+                        "Press Connect - if it still fails, switch the ESP32 off and on."
+                    return@launch
+                }
+                // The version arrives right after connecting (PING answer).
+                withTimeoutOrNull(6_000) { while (fwVersion.isEmpty()) delay(100) }
+                fwStatus = when {
+                    fwVersion.isEmpty() -> "✅ Reconnected - update finished."
+                    fwVersion != oldVersion -> "✅ Update finished - ESP32 now runs firmware $fwVersion"
+                    else -> "⚠ Reconnected, but the ESP32 still reports $fwVersion - " +
+                        "the update did not take, the old firmware is running."
+                }
             } finally {
                 updatingFirmware = false
+                opMutex.unlock()
+                // The SD refresh after connecting was skipped while the
+                // update held the lock - do it now.
+                if (bleState == BleLink.State.READY) refreshSd()
             }
         }
     }

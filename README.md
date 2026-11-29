@@ -37,6 +37,11 @@ Bosch GmbH or any other trademark mentioned.
   and written instead of the original. A standalone checker/fixer is also
   available ([`tools/m3c_checksum_gui.py`](tools/m3c_checksum_gui.py)).
   See [Checksum correction](#checksum-correction).
+- ✅ **VIN check before every write (firmware 2.3+).** The flash file
+  carries the bike's VIN (17 characters, at file offset `0x3A01C` on the
+  tested ECU). Before anything is sent to the ECU, the file's VIN must match
+  the VIN the ECU reported at CONNECT. A file from another bike - or a file
+  with no VIN in it - is refused and nothing is written.
 
 ## Hardware
 
@@ -256,8 +261,8 @@ The start screen has two modes:
 
 - **Flasher:** ECU CONNECT (VIN, calibration, date, version), READ FLASH to
   the SD card, SD card file list, upload from / save to the phone, delete,
-  **WRITE TO ECU** with status and progress bar (checksum check → erase →
-  write).
+  **WRITE TO ECU** with status and progress bar (VIN check → checksum check →
+  erase → write).
 - **Diagnostics** (firmware 2.0+): live data, fault codes with descriptions
   and a searchable code list, ECU info.
 
