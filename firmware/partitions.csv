@@ -1,0 +1,13 @@
+# M3C Flasher - dual-OTA partition table for ESP32-S3 N16R8 (16 MB flash)
+# Two app slots so the firmware can update itself over the air from the
+# SD card. The app is ~1.5 MB, so 6.25 MB per slot is huge headroom.
+# The SD card (external) holds all data, so no big internal data area is
+# needed. Arduino picks this file up automatically when it sits in the
+# sketch folder.
+# Name,     Type, SubType,  Offset,    Size
+nvs,        data, nvs,      0x9000,    0x5000
+otadata,    data, ota,      0xe000,    0x2000
+app0,       app,  ota_0,    0x10000,   0x640000
+app1,       app,  ota_1,    0x650000,  0x640000
+spiffs,     data, spiffs,   0xc90000,  0x360000
+coredump,   data, coredump, 0xff0000,  0x10000

@@ -739,4 +739,157 @@ class FlasherModel private constructor(private val appContext: Context) {
             ble.connect()
         }
     }
+
+    // ==================================================================
+    // Firmware update over the air (from the SD card /firmware folder)
+    //
+    // Needs ESP32 firmware 2.2+ built with the dual-OTA partition table.
+    // The new .bin is uploaded to /firmware, then OTA_UPDATE flashes the
+    // second app slot and the ESP32 reboots on the new version. The old
+    // version stays if anything fails.
+    // ==================================================================
+    val fwFiles = mutableStateListOf<SdFile>()
+    /** null = unknown yet, false = old single-slot layout, true = OTA-capable. */
+    var otaHasPartition by mutableStateOf<Boolean?>(null); private set
+    var fwStatus by mutableStateOf(""); private set
+    var otaProgress by mutableStateOf<Float?>(null); private set
+    var updatingFirmware by mutableStateOf(false); private set
+
+    fun refreshFirmware() = runOp(OpKind.SD) {
+        fwStatus = "Reading firmware list..."
+        send("PING")
+        send("OTA_INFO")
+        send("FW_LIST")
+        val found = mutableListOf<SdFile>()
+        while (true) {
+            val l = next(10_000)
+            when {
+                l.startsWith("VERSION:") -> fwVersionInternal(l.removePrefix("VERSION:").trim())
+                l.startsWith("OTA:PART:") -> otaHasPartition = l.endsWith(":yes")
+                l.startsWith("FWFILE:") -> {
+                    val p = l.split(":")
+                    if (p.size >= 3) found.add(SdFile(p[1], p[2].toLongOrNull() ?: 0))
+                }
+                l == "FWLIST_DONE" -> break
+            }
+        }
+        fwFiles.clear(); fwFiles.addAll(found)
+        fwStatus = when {
+            otaHasPartition == false ->
+                "This ESP32 firmware has no second slot. Flash firmware 2.2+ once over " +
+                    "USB (with the OTA partition table) before SD updates work."
+            found.isEmpty() -> "No firmware files on the SD card yet - upload one."
+            else -> "${found.size} firmware file(s) on the SD card."
+        }
+    }
+
+    private fun fwVersionInternal(v: String) { fwVersion = v }
+
+    fun uploadFirmware(source: Uri) = runOp(OpKind.SD) {
+        val name = displayName(source)?.replace(Regex("[\\\\/:*?\"<>|]"), "_") ?: "firmware.bin"
+        val data = withContext(Dispatchers.IO) {
+            appContext.contentResolver.openInputStream(source)?.use { it.readBytes() }
+        }
+        if (data == null) { fwStatus = "Could not open the file"; return@runOp }
+        if (data.isEmpty() || data[0] != 0xE9.toByte()) {
+            fwStatus = "This does not look like an ESP32 image (should start with 0xE9). " +
+                "Use the plain app .bin, not the \"merged\" one."
+            return@runOp
+        }
+        if (data.size.toLong() == EXPECTED_BIN_SIZE) {
+            fwStatus = "This is $EXPECTED_BIN_SIZE B - that looks like an ECU tune file, " +
+                "not firmware. Not uploading."
+            return@runOp
+        }
+        fwStatus = "Uploading $name (${data.size} B) over Bluetooth - this takes a few minutes..."
+        otaProgress = 0f
+        send("WUPLOAD:/firmware/$name:${data.size}")
+        expectOk("STATUS:UPLOAD_READY")
+        var pos = 0
+        while (pos < data.size) {
+            val end = minOf(pos + 1024, data.size)
+            send("WB64:" + Base64.encodeToString(data, pos, end - pos, Base64.NO_WRAP))
+            expectOk("STATUS:CHUNK_OK")
+            pos = end
+            otaProgress = pos.toFloat() / data.size
+        }
+        send("WUPLOAD_DONE")
+        expectOk("STATUS:UPLOAD_DONE")
+        otaProgress = null
+        fwStatus = "✅ $name uploaded. Now press UPDATE to flash it."
+        refreshFirmwareInline()
+    }
+
+    private suspend fun refreshFirmwareInline() {
+        send("OTA_INFO")
+        send("FW_LIST")
+        val found = mutableListOf<SdFile>()
+        while (true) {
+            val l = next(10_000)
+            when {
+                l.startsWith("OTA:PART:") -> otaHasPartition = l.endsWith(":yes")
+                l.startsWith("FWFILE:") -> {
+                    val p = l.split(":")
+                    if (p.size >= 3) found.add(SdFile(p[1], p[2].toLongOrNull() ?: 0))
+                }
+                l == "FWLIST_DONE" -> break
+            }
+        }
+        fwFiles.clear(); fwFiles.addAll(found)
+    }
+
+    /**
+     * Flashes [name] (must be in /firmware on the SD card). The ESP32
+     * reboots when done and the Bluetooth link drops, so the app
+     * reconnects automatically afterwards.
+     */
+    fun updateFirmware(name: String) {
+        if (busy || updatingFirmware || bleState != BleLink.State.READY) return
+        if (otaHasPartition == false) {
+            fwStatus = "This ESP32 has no second slot - flash firmware 2.2+ over USB first."
+            return
+        }
+        updatingFirmware = true
+        scope.launch {
+            try {
+                fwStatus = "Flashing $name..."
+                otaProgress = 0f
+                send("OTA_UPDATE:$name")
+                var rebooting = false
+                while (true) {
+                    val l = next(120_000)
+                    when {
+                        l.startsWith("OTA:BEGIN:") -> fwStatus = "Writing firmware to the second slot..."
+                        l.startsWith("OTA:PROGRESS:") ->
+                            otaProgress = (l.split(":").getOrNull(2)?.toFloatOrNull() ?: 0f) / 100f
+                        l == "OTA:DONE:REBOOT" -> { rebooting = true; break }
+                        l.startsWith("OTA:ERR:") -> {
+                            val r = l.removePrefix("OTA:ERR:")
+                            fwStatus = if (r == "NO_OTA_PARTITION")
+                                "This ESP32 has no second slot - flash firmware 2.2+ over USB first."
+                            else "Update failed: $r (old firmware is still running)"
+                            otaProgress = null
+                            return@launch
+                        }
+                    }
+                }
+                if (rebooting) {
+                    otaProgress = null
+                    fwStatus = "✅ Done - ESP32 restarting on the new version, reconnecting..."
+                    ecuConnected = false; liveOn = false
+                    withTimeoutOrNull(5000) { while (bleState != BleLink.State.DISCONNECTED) delay(100) }
+                    ble.disconnect()
+                    delay(3000)
+                    ble.connect()
+                }
+            } catch (e: Exception) {
+                // A LinkLost here is expected if the ESP rebooted before we
+                // read OTA:DONE; treat it as a reboot and reconnect.
+                fwStatus = "ESP32 restarting, reconnecting..."
+                ble.disconnect(); delay(3000); ble.connect()
+            } finally {
+                updatingFirmware = false
+            }
+        }
+    }
 }

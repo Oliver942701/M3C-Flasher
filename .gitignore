@@ -1,5 +1,7 @@
 *.bin
 *.csv
+# ...but the firmware partition table must ship with the sketch
+!firmware/partitions.csv
 __pycache__/
 *.pyc
 Claude outputs/

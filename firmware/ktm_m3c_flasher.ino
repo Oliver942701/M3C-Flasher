@@ -17,7 +17,7 @@
 #define EXPECTED_BIN_SIZE 262144UL
 
 // 2.0 = flasher + diagnostics mode in one firmware
-#define FW_VERSION "2.0"
+#define FW_VERSION "2.2"
 
 CanFrame rxFrame;
 String serialBuf = "";
@@ -156,6 +156,45 @@ void testerPresentNoWait() {
   ESP32Can.writeFrame(tx);
 }
 
+// =====================================================================
+// SECURITY ACCESS - seed/key
+//
+// The ECU sends a 4-byte seed (a challenge); the tool must answer with
+// the matching 4-byte key. The key is NOT fixed - it is computed from
+// the seed. The relation was recovered by comparing two Flex connect
+// logs from different ECUs:
+//
+//   bike 1 (QH250010): seed B9 22 7B 59  ->  key 5F B7 B7 70
+//   bike 2 (QH251010): seed F4 57 08 DE  ->  key 45 8C 8B 1F
+//
+//   key = (seed * 0xFCA558A3 + 0x87FF95C5)  (mod 2^32, 32-bit wrap)
+//
+// seed/key are big-endian (first byte = most significant).
+//
+// NOTE: this formula fits both known bikes exactly, but is only
+// CONFIRMED on those two. On a new ECU: if CONNECT succeeds the formula
+// held there too; if it fails with ERR:KEY_REJECTED, that ECU's seed
+// needs the real key (record a Flex connect log of it) so the formula
+// can be verified / refined with a third data point.
+//
+// The same computed key is used everywhere security access happens:
+// CONNECT, the re-auth before READ, and (via CONNECT) WRITE - because
+// the key is always derived from whatever seed the ECU sends at that
+// moment, so one function covers all of them.
+// =====================================================================
+void computeKeyFromSeed(const uint8_t* seed, uint8_t* key) {
+  uint32_t s = ((uint32_t)seed[0] << 24) | ((uint32_t)seed[1] << 16) |
+               ((uint32_t)seed[2] << 8) | (uint32_t)seed[3];
+  uint32_t k = s * 0xFCA558A3UL + 0x87FF95C5UL;   // uint32 wraps mod 2^32
+  key[0] = (k >> 24) & 0xFF;
+  key[1] = (k >> 16) & 0xFF;
+  key[2] = (k >> 8) & 0xFF;
+  key[3] = k & 0xFF;
+  Out.print("STEP:Key:");
+  for (int i = 0; i < 4; i++) { if (key[i] < 0x10) Out.print('0'); Out.print(key[i], HEX); }
+  Out.println();
+}
+
 bool waitSeedAndAnswer(unsigned long timeoutMs) {
   unsigned long start = millis(), lastTP = millis();
   while (millis() - start < timeoutMs) {
@@ -170,10 +209,19 @@ bool waitSeedAndAnswer(unsigned long timeoutMs) {
         Out.println();
         if (rxFrame.data[0] == 0x05 && rxFrame.data[1] == 0xA0) {
           Out.println("STEP:GotSeed");
+          uint8_t key[4];
+          computeKeyFromSeed(&rxFrame.data[2], key);
           delay(10);
-          send8(0x05, 0x65, 0x5F, 0xB7, 0xB7, 0x70, 0x00, 0x00);
+          send8(0x05, 0x65, key[0], key[1], key[2], key[3], 0x00, 0x00);
           uint8_t resp[8];
-          waitResponse(resp, 300);
+          if (waitResponse(resp, 300) && resp[1] == 0xA0) {
+            Out.println("STEP:SecurityGranted");
+          } else {
+            // The ECU did not accept the key. Most likely this ECU's
+            // seed/key does not follow the recovered formula.
+            Out.println("ERR:KEY_REJECTED");
+            return false;
+          }
           return true;
         }
       }
@@ -195,7 +243,9 @@ bool waitSeed2AndAnswer(unsigned long timeoutMs) {
     if (waitResponse(resp, 300)) {
       if (resp[0] == 0x01 && resp[1] == 0xFF) {
         Out.println("STEP:GotSeed2");
-        send8(0x01, 0xFF, 0x5F, 0xB7, 0xB7, 0x70, 0, 0);
+        uint8_t key[4];
+        computeKeyFromSeed(&resp[2], key);
+        send8(0x01, 0xFF, key[0], key[1], key[2], key[3], 0, 0);
         waitResponse(resp, 300);
         return true;
       } else {
@@ -1220,6 +1270,7 @@ void doEspRestart() {
 }
 
 #include "diagnostics.h"
+#include "ota_update.h"
 #include "webui.h"
 
 void handleSerialLine(String line) {
@@ -1229,6 +1280,9 @@ void handleSerialLine(String line) {
   // Diagnostics commands and the flash/diagnostics safety lock
   // (see diagnostics.h)
   if (handleDiagCommand(line)) return;
+
+  // Firmware-update-over-SD commands (see ota_update.h)
+  if (handleOtaCommand(line)) return;
 
   if (line == "CONNECT") {
     if (!flashAllowed()) return;
@@ -1356,6 +1410,7 @@ void setup() {
   if (SD.begin(SD_CS, SPI, 4000000)) {
     sdReady = true;
     Out.println("STATUS:SD_OK");
+    otaEnsureDir();   // make sure the /firmware folder exists
   } else {
     sdReady = false;
     Out.println("STATUS:SD_FAIL");

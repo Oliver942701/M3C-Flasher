@@ -110,6 +110,8 @@ OUT− → ESP32 GND + transceiver GND.
 ```
 firmware/
   ktm_m3c_flasher.ino   - Main Arduino sketch (CAN protocol, Connect/Read/Write)
+  ota_update.h          - Firmware-update-over-SD (OTA from the /firmware folder)
+  partitions.csv        - Dual-OTA partition table (two app slots)
   blocks.h              - Calibration blocks written to the ECU during Connect
   checksum.h            - Built-in CRC-16/MODBUS checksum check and correction
   ble_link.h            - Bluetooth LE link (Nordic UART Service) for the Android app
@@ -148,8 +150,13 @@ read-back matches byte for byte.
 1. Open the `firmware/` folder in the Arduino IDE and select
    **Tools → Board → ESP32S3 Dev Module**. For the ESP32-S3 N16R8 also set
    **Flash Size → 16MB** and **PSRAM → OPI PSRAM**. Set
-   **Partition Scheme → Huge APP (3MB No OTA/1MB SPIFFS)** (WiFi + Bluetooth
-   do not fit into the default partition) and upload.
+   the partition table. A `partitions.csv` ships in the `firmware/` folder
+   and gives two app slots for over-the-air updates; the Arduino IDE picks
+   it up automatically. (If you prefer a built-in scheme, choose
+   **Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)** -
+   it also has a second slot. The old single-slot **Huge APP** works too,
+   but then firmware updates over the SD card are not available.) Upload
+   over USB.
 2. Use one of the three interfaces - they all talk to the same firmware:
    - **Desktop:** connect over USB and run `gui/ktm_m3c_flasher_gui.py`
      (`pip install pyserial`).
@@ -196,6 +203,47 @@ brick the ECU, so the firmware enforces:
 Serial / BLE commands: `MODE`, `ECU_RELEASE`, `DIAG_LIVE:1` / `DIAG_LIVE:0`,
 `INFO`, `DTC_READ`, `DTC_CLEAR:OBD` (or `KWP` / `UDS`). See the header of
 `firmware/diagnostics.h` for the answer formats.
+
+## Firmware update over the SD card (no USB cable)
+
+From firmware 2.2, the ESP32 can update itself from a file on the SD card,
+so you do not need the USB cable after the first flash. It uses two app
+slots (A/B): the running firmware stays in one slot while the update is
+written to the other, verified and only then made the boot slot. A failed
+or corrupt update never bricks the board - it just keeps the old version.
+
+SD card layout:
+
+```
+/                 ECU tuning / dump files (262144 bytes)
+/firmware/        firmware update files (ESP32 app .bin, ~1.5 MB)
+```
+
+The two folders never mix: the flasher file list shows only root files and
+the firmware list shows only `/firmware/`. A firmware image must start with
+`0xE9` and a tune file must be exactly 262144 bytes, so one can never be
+used in place of the other.
+
+How to update:
+
+1. In the Arduino IDE: **Sketch → Export Compiled Binary**. Use the plain
+   app file (for example `ktm_m3c_flasher.ino.bin`), **not** the one ending
+   in `.merged.bin`.
+2. Put it on the SD card in `/firmware/` - from a card reader, or over
+   Bluetooth / USB with the app's or desktop GUI's **Firmware** screen.
+3. Press **UPDATE ESP32**. The ESP32 writes the new slot, verifies it and
+   restarts on the new version. The app/GUI reconnects automatically.
+
+The update is blocked while a flash or diagnostics session is running, the
+same safety lock as everything else. Keep power connected during the update.
+
+**One-time setup:** the two-slot partition table must be flashed once over
+USB (see Usage, step 1). After that every update goes through the SD card.
+On the old single-slot layout the update reports `OTA:ERR:NO_OTA_PARTITION`.
+
+Serial / BLE commands: `FW_LIST`, `OTA_INFO`, `OTA_UPDATE:<name>` (name is a
+file in `/firmware`). Answers: `OTA:BEGIN:<bytes>`, `OTA:PROGRESS:<pct>`,
+`OTA:DONE:REBOOT`, or `OTA:ERR:<reason>`.
 
 ## Android app
 

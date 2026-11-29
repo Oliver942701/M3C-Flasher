@@ -374,6 +374,15 @@ class FlasherGUI:
                                      cursor='hand2')
         self.btn_wiring.pack(side='left', padx=(0, 6))
 
+        # ESP32 firmware update over the SD card (no USB cable needed)
+        self.btn_firmware = tk.Button(top, text='FIRMWARE',
+                                      command=self._open_firmware,
+                                      bg='#3c3c3c', fg='white',
+                                      font=('Segoe UI', 10, 'bold'),
+                                      relief='flat', padx=12, pady=6,
+                                      cursor='hand2')
+        self.btn_firmware.pack(side='left', padx=(0, 6))
+
         self.status_label = tk.Label(top, text='● Disconnected',
                                       bg='#2d2d2d', fg='#888888',
                                       font=('Consolas', 9, 'bold'))
@@ -807,6 +816,264 @@ class FlasherGUI:
     # If the board does not come back (some boards have no auto-reset
     # circuit), the "RESET" serial command is sent as a fallback.
     # =================================================================
+    # =================================================================
+    # FIRMWARE UPDATE (over the SD card, no USB cable)
+    #
+    # The new firmware .bin (Arduino IDE: Sketch -> Export Compiled
+    # Binary, the plain app file) is uploaded to the SD card's /firmware
+    # folder, then the ESP32 flashes itself from it (OTA_UPDATE) and
+    # restarts on the new version. Needs firmware 2.2+ built with the
+    # dual-OTA partition table.
+    # =================================================================
+    def _open_firmware(self):
+        if self.op_busy:
+            return
+        win = tk.Toplevel(self.root)
+        win.title('ESP32 firmware update')
+        win.geometry('560x440')
+        win.configure(bg='#1e1e1e')
+        self.fw_win = win
+
+        tk.Label(win, text='ESP32 firmware update', bg='#1e1e1e', fg='#4ec9b0',
+                 font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=12, pady=(10, 2))
+        tk.Label(win, text='Upload a firmware .bin to the SD card, then flash it. '
+                           'The old version stays if anything fails.',
+                 bg='#1e1e1e', fg='#cccccc', font=('Consolas', 9),
+                 wraplength=530, justify='left').pack(anchor='w', padx=12)
+
+        self.fw_current = tk.Label(win, text='Firmware on ESP32: ?', bg='#1e1e1e',
+                                   fg='#ffffff', font=('Consolas', 10, 'bold'))
+        self.fw_current.pack(anchor='w', padx=12, pady=(6, 0))
+        self.fw_part = tk.Label(win, text='', bg='#1e1e1e', fg='#f0a500',
+                                font=('Consolas', 9), wraplength=530, justify='left')
+        self.fw_part.pack(anchor='w', padx=12)
+
+        tk.Label(win, text='Files in /firmware on the SD card:', bg='#1e1e1e',
+                 fg='#cccccc', font=('Segoe UI', 9, 'bold')).pack(anchor='w', padx=12, pady=(8, 2))
+        lf = tk.Frame(win, bg='#1e1e1e')
+        lf.pack(fill='both', expand=True, padx=12)
+        self.fw_listbox = tk.Listbox(lf, bg='#0d0d0d', fg='#d4d4d4',
+                                     font=('Consolas', 10), height=6,
+                                     selectbackground='#0078d4')
+        self.fw_listbox.pack(side='left', fill='both', expand=True)
+        sb = ttk.Scrollbar(lf, orient='vertical', command=self.fw_listbox.yview)
+        sb.pack(side='right', fill='y')
+        self.fw_listbox.configure(yscrollcommand=sb.set)
+        self.fw_files = []
+
+        btns = tk.Frame(win, bg='#1e1e1e')
+        btns.pack(fill='x', padx=12, pady=6)
+        tk.Button(btns, text='Refresh', command=self._fw_refresh, bg='#3c3c3c',
+                  fg='white', relief='flat', padx=10, pady=3).pack(side='left')
+        tk.Button(btns, text='Upload .bin to SD', command=self._fw_upload, bg='#0078d4',
+                  fg='white', relief='flat', padx=10, pady=3).pack(side='left', padx=6)
+        self.fw_update_btn = tk.Button(btns, text='UPDATE ESP32', command=self._fw_update,
+                                       bg='#c84b2f', fg='white', relief='flat',
+                                       font=('Segoe UI', 9, 'bold'), padx=10, pady=3)
+        self.fw_update_btn.pack(side='right')
+
+        self.fw_progress_var = tk.DoubleVar()
+        ttk.Progressbar(win, variable=self.fw_progress_var, maximum=100).pack(
+            fill='x', padx=12, pady=(4, 2))
+        self.fw_status = tk.Label(win, text='', bg='#1e1e1e', fg='#cccccc',
+                                  font=('Consolas', 9), wraplength=530, justify='left')
+        self.fw_status.pack(anchor='w', padx=12)
+
+        threading.Thread(target=self._fw_refresh_thread, daemon=True).start()
+
+    def _fw_refresh(self):
+        if self.op_busy:
+            return
+        threading.Thread(target=self._fw_refresh_thread, daemon=True).start()
+
+    def _fw_refresh_thread(self):
+        self._set_busy(True)
+        try:
+            if not self._ensure_serial():
+                self.fw_status.config(text='ESP32 not found - check the port')
+                return
+            # firmware version + OTA partition info
+            self._send('PING')
+            self._send('OTA_INFO')
+            self._send('FW_LIST')
+            files = []
+            self.root.after(0, self.fw_listbox.delete, 0, 'end')
+            has_part = None
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                line = self._read_line(timeout=1.0)
+                if line is None:
+                    continue
+                if line.startswith('VERSION:'):
+                    v = line.split(':', 1)[1].strip()
+                    self.fw_version = v
+                    self.root.after(0, self.fw_current.config,
+                                    {'text': f'Firmware on ESP32: {v}'})
+                elif line.startswith('OTA:PART:'):
+                    has_part = line.endswith(':yes')
+                elif line.startswith('FWFILE:'):
+                    p = line.split(':')
+                    if len(p) >= 3:
+                        files.append(p[1])
+                        self.root.after(0, self.fw_listbox.insert, 'end',
+                                        f'{p[1]}  ({p[2]} B)')
+                elif line == 'FWLIST_DONE':
+                    break
+            self.fw_files = files
+            if has_part is False:
+                self.root.after(0, self.fw_part.config, {
+                    'text': '⚠ This ESP32 firmware has no second slot (old partition '
+                            'layout). Flash firmware 2.2+ once over USB with the '
+                            'OTA partition table before SD updates work.'})
+            elif has_part is True:
+                self.root.after(0, self.fw_part.config, {'text': ''})
+            if not files:
+                self.fw_status.config(text='No .bin files in /firmware yet - upload one.')
+            else:
+                self.fw_status.config(text=f'{len(files)} firmware file(s) on the SD card.')
+        finally:
+            self._set_busy(False)
+
+    def _fw_upload(self):
+        if self.op_busy or not self._esp_ready():
+            return
+        threading.Thread(target=self._fw_upload_thread, daemon=True).start()
+
+    def _fw_upload_thread(self):
+        local_path = self._ask_on_main(
+            filedialog.askopenfilename,
+            title='Select the firmware .bin (Export Compiled Binary, plain app file)',
+            filetypes=[('Firmware', '*.bin'), ('All files', '*.*')])
+        if not local_path:
+            return
+        self._set_busy(True)
+        try:
+            with open(local_path, 'rb') as lf:
+                data = lf.read()
+            name = os.path.basename(local_path)
+            if data[:1] != b'\xe9':
+                self.fw_status.config(
+                    text='⚠ This file does not look like an ESP32 image (should '
+                         'start with 0xE9). Use the plain app .bin, not "merged".')
+                return
+            if len(data) == BIN_SIZE:
+                self.fw_status.config(
+                    text='⚠ This is 262144 B - that looks like an ECU tune file, '
+                         'not firmware. Not uploading.')
+                return
+            target = f'/firmware/{name}'
+            self.fw_status.config(text=f'Uploading {name} ({len(data)} B) to SD...')
+            self._send(f'WUPLOAD:{target}:{len(data)}')
+            deadline = time.time() + 5
+            ready = False
+            while time.time() < deadline:
+                line = self._read_line(timeout=1.0)
+                if line == 'STATUS:UPLOAD_READY':
+                    ready = True
+                    break
+                if line and line.startswith('ERR:'):
+                    self.fw_status.config(text=line)
+                    return
+            if not ready:
+                self.fw_status.config(text='ERR: ESP32 did not confirm the upload')
+                return
+            total = (len(data) + UPLOAD_CHUNK_SIZE - 1) // UPLOAD_CHUNK_SIZE
+            for i in range(total):
+                chunk = data[i * UPLOAD_CHUNK_SIZE:(i + 1) * UPLOAD_CHUNK_SIZE]
+                self._send(f'WDATA:{chunk.hex().upper()}')
+                d2 = time.time() + 3
+                ok = False
+                while time.time() < d2:
+                    line = self._read_line(timeout=1.0)
+                    if line == 'STATUS:CHUNK_OK':
+                        ok = True
+                        break
+                    if line and line.startswith('ERR:'):
+                        self.fw_status.config(text=f'{line} (chunk {i+1}/{total})')
+                        return
+                if not ok:
+                    self.fw_status.config(text=f'ERR: timeout at chunk {i+1}/{total}')
+                    return
+                self.fw_progress_var.set((i + 1) / total * 100)
+                if i % 20 == 0:
+                    self.fw_status.config(text=f'Uploading: {i+1}/{total}')
+            self._send('WUPLOAD_DONE')
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                line = self._read_line(timeout=1.0)
+                if line == 'STATUS:UPLOAD_DONE':
+                    break
+            self.fw_progress_var.set(0)
+            self.fw_status.config(text=f'✅ {name} uploaded. Press Refresh, then UPDATE ESP32.')
+        except Exception as e:
+            self.fw_status.config(text=f'ERR: {e}')
+        finally:
+            self._set_busy(False)
+            self._fw_refresh()
+
+    def _fw_update(self):
+        if self.op_busy:
+            return
+        sel = self.fw_listbox.curselection()
+        if not sel or sel[0] >= len(self.fw_files):
+            self.fw_status.config(text='Select a firmware file from the list first.')
+            return
+        name = self.fw_files[sel[0]]
+        if not messagebox.askyesno(
+                'Update ESP32 firmware',
+                f'Flash {name} to the ESP32?\n\n'
+                '- Keep the USB cable / power connected\n'
+                '- The ESP32 restarts on the new version when done\n'
+                '- If anything fails, the old version stays\n\n'
+                'The app will reconnect automatically after the restart.'):
+            return
+        threading.Thread(target=self._fw_update_thread, args=(name,), daemon=True).start()
+
+    def _fw_update_thread(self, name):
+        self._set_busy(True)
+        try:
+            if not self._ensure_serial():
+                self.fw_status.config(text='ESP32 not found')
+                return
+            self.fw_status.config(text=f'Flashing {name}...')
+            self.fw_progress_var.set(0)
+            self._send(f'OTA_UPDATE:{name}')
+            deadline = time.time() + 120
+            rebooting = False
+            while time.time() < deadline:
+                line = self._read_line(timeout=2.0)
+                if line is None:
+                    continue
+                if line.startswith('OTA:PROGRESS:'):
+                    try:
+                        self.fw_progress_var.set(float(line.split(':')[2]))
+                    except (ValueError, IndexError):
+                        pass
+                elif line.startswith('OTA:BEGIN:'):
+                    self.fw_status.config(text='Writing firmware to the second slot...')
+                elif line == 'OTA:DONE:REBOOT':
+                    rebooting = True
+                    self.fw_status.config(text='✅ Done - ESP32 restarting on the new version...')
+                    break
+                elif line.startswith('OTA:ERR:'):
+                    reason = line[len('OTA:ERR:'):]
+                    if reason == 'NO_OTA_PARTITION':
+                        self.fw_status.config(
+                            text='❌ This ESP32 has no second slot. Flash firmware 2.2+ '
+                                 'once over USB with the OTA partition table first.')
+                    else:
+                        self.fw_status.config(text=f'❌ Update failed: {reason} '
+                                                   '(old firmware is still running)')
+                    return
+            if not rebooting:
+                self.fw_status.config(text='❌ No answer from the ESP32')
+                return
+        finally:
+            self._set_busy(False)
+        # Reconnect after the reboot and show the new version.
+        time.sleep(6)
+        self._fw_refresh()
+
     def _do_reset(self):
         msg = ('Restart the ESP32?\n\n'
                'Any operation in progress will be stopped and the ECU '

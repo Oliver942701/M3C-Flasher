@@ -133,6 +133,7 @@ fun FlasherScreen(m: FlasherModel) {
     var confirmClear by remember { mutableStateOf(false) }
     var confirmEndSession by remember { mutableStateOf(false) }
     var showWiring by remember { mutableStateOf(false) }
+    var showFirmware by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var showCodeList by remember { mutableStateOf(false) }
     var askReadName by remember { mutableStateOf(false) }
@@ -163,6 +164,9 @@ fun FlasherScreen(m: FlasherModel) {
     // --- File pickers ---
     val pickUpload = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) m.uploadFile(uri)
+    }
+    val pickFirmware = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) m.uploadFirmware(uri)
     }
     val pickDownload = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -197,6 +201,7 @@ fun FlasherScreen(m: FlasherModel) {
                 onFlasher = { goTo(Screen.FLASHER) },
                 onDiag = { goTo(Screen.DIAG) },
                 onWiring = { showWiring = true },
+                onFirmware = { showFirmware = true },
                 onReset = { confirmReset = true },
                 onLog = { showLog = !showLog },
                 showLog = showLog,
@@ -332,6 +337,14 @@ fun FlasherScreen(m: FlasherModel) {
         )
     }
     if (showCodeList) CodeListDialog(onClose = { showCodeList = false })
+    if (showFirmware) {
+        LaunchedEffect(Unit) { m.refreshFirmware() }
+        FirmwareDialog(
+            m,
+            onClose = { showFirmware = false },
+            onUpload = { pickFirmware.launch(arrayOf("*/*")) },
+        )
+    }
     if (showWiring) {
         AlertDialog(
             onDismissRequest = { showWiring = false },
@@ -361,6 +374,7 @@ private fun StartContent(
     onFlasher: () -> Unit,
     onDiag: () -> Unit,
     onWiring: () -> Unit,
+    onFirmware: () -> Unit,
     onReset: () -> Unit,
     onLog: () -> Unit,
     showLog: Boolean,
@@ -409,6 +423,7 @@ private fun StartContent(
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = onWiring) { Text("Wiring") }
+        OutlinedButton(onClick = onFirmware, enabled = bleReady && !m.busy) { Text("Firmware") }
         OutlinedButton(onClick = onReset, enabled = bleReady && !m.busy) { Text("Reset ESP32") }
         OutlinedButton(onClick = onLog) { Text(if (showLog) "Hide log" else "Log") }
     }
@@ -808,6 +823,82 @@ private fun InfoLine(label: String, value: String) {
         Text(label, color = Grey, fontSize = 13.sp, modifier = Modifier.weight(1f))
         Text(value.ifEmpty { "–" }, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Color.White)
     }
+}
+
+@Composable
+private fun FirmwareDialog(m: FlasherModel, onClose: () -> Unit, onUpload: () -> Unit) {
+    var selected by remember { mutableStateOf<String?>(null) }
+    val canAct = m.bleState == BleLink.State.READY && !m.busy && !m.updatingFirmware
+    AlertDialog(
+        onDismissRequest = { if (!m.updatingFirmware) onClose() },
+        title = { Text("ESP32 firmware update") },
+        text = {
+            Column {
+                Text(
+                    "Upload a firmware .bin to the SD card, then flash it. The old " +
+                        "version stays if anything fails. Firmware over Bluetooth takes a " +
+                        "few minutes.",
+                    fontSize = 13.sp, color = Grey
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("On ESP32: firmware ${m.fwVersion.ifEmpty { "?" }}", fontSize = 13.sp)
+                if (m.otaHasPartition == false) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "⚠ This firmware has no second slot. Flash firmware 2.2+ once over " +
+                            "USB (with the OTA partition table) before SD updates work.",
+                        color = Color(0xFFFFC46B), fontSize = 13.sp
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Files in /firmware:", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                if (m.fwFiles.isEmpty()) {
+                    Text("none yet", color = Grey, fontSize = 13.sp)
+                }
+                m.fwFiles.forEach { f ->
+                    val sel = f.name == selected
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .background(if (sel) Green.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(6.dp))
+                            .border(1.dp, if (sel) Green else Color(0xFF3C3C3C), RoundedCornerShape(6.dp))
+                            .clickable(enabled = canAct) { selected = if (sel) null else f.name }
+                            .padding(10.dp)
+                    ) {
+                        Text(f.name, fontFamily = FontFamily.Monospace, fontSize = 13.sp,
+                            modifier = Modifier.weight(1f))
+                        Text("${f.size / 1024} KB", color = Grey, fontSize = 12.sp)
+                    }
+                }
+                m.otaProgress?.let { p ->
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { p.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(8.dp), color = Green,
+                    )
+                }
+                if (m.fwStatus.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(m.fwStatus, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onUpload, enabled = canAct) { Text("Upload .bin") }
+                    OutlinedButton(onClick = { m.refreshFirmware() }, enabled = canAct) { Text("Refresh") }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { selected?.let { m.updateFirmware(it) } },
+                enabled = canAct && selected != null && m.otaHasPartition != false
+            ) { Text("UPDATE ESP32", color = Red, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose, enabled = !m.updatingFirmware) { Text("Close") }
+        }
+    )
 }
 
 @Composable
